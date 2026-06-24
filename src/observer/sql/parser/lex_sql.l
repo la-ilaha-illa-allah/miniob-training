@@ -68,6 +68,11 @@ QUOTE            [\'\"]
 [Ii][Nn][Tt]                                         RETURN_TOKEN(INT_T);
 [Cc][Hh][Aa][Rr]                                     RETURN_TOKEN(STRING_T);
 [Ff][Ll][Oo][Aa][Tt]                                 RETURN_TOKEN(FLOAT_T);
+[Dd][Aa][Tt][Ee]                                     RETURN_TOKEN(DATE_T);
+[Cc][Oo][Uu][Nn][Tt]                                 RETURN_TOKEN(COUNT);
+[Mm][Aa][Xx]                                         RETURN_TOKEN(MAX);
+[Mm][Ii][Nn]                                         RETURN_TOKEN(MIN);
+[Aa][Vv][Gg]                                         RETURN_TOKEN(AVG);
 [Ll][Oo][Aa][Dd]                                     RETURN_TOKEN(LOAD);
 [Dd][Aa][Tt][Aa]                                     RETURN_TOKEN(DATA);
 [Ii][Nn][Ff][Ii][Ll][Ee]                             RETURN_TOKEN(INFILE);
@@ -76,6 +81,9 @@ QUOTE            [\'\"]
 ")"                                                  RETURN_TOKEN(RBRACE);
 
 ","                                                  RETURN_TOKEN(COMMA);
+"+"                                                  RETURN_TOKEN(PLUS);
+"-"                                                  RETURN_TOKEN(MINUS);
+"/"                                                  RETURN_TOKEN(DIV);
 "="                                                  RETURN_TOKEN(EQ);
 "<="                                                 RETURN_TOKEN(LE);
 "<>"                                                 RETURN_TOKEN(NE);

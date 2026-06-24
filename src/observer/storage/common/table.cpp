@@ -14,6 +14,7 @@ See the Mulan PSL v2 for more details. */
 
 #include <limits.h>
 #include <string.h>
+#include <stdio.h>
 #include <algorithm>
 
 #include "common/defs.h"
@@ -118,6 +119,48 @@ RC Table::create(
   clog_manager_ = clog_manager;
   LOG_INFO("Successfully create table %s:%s", base_dir, name);
   return rc;
+}
+
+RC Table::remove()
+{
+  if (common::is_blank(name())) {
+    LOG_WARN("Name cannot be empty");
+    return RC::INVALID_ARGUMENT;
+  }
+
+  // 1. 同步并删除所有索引
+  for (Index *index : indexes_) {
+    if (index != nullptr) {
+      std::string index_file = table_index_file(base_dir_.c_str(), name(), index->index_meta().name());
+      index->sync();
+      delete index;
+      ::remove(index_file.c_str());
+    }
+  }
+  indexes_.clear();
+
+  // 2. 关闭 record_handler
+  if (record_handler_ != nullptr) {
+    record_handler_->close();
+    delete record_handler_;
+    record_handler_ = nullptr;
+  }
+
+  // 3. 关闭 data_buffer_pool 并删除数据文件
+  if (data_buffer_pool_ != nullptr) {
+    data_buffer_pool_->close_file();
+    data_buffer_pool_ = nullptr;
+  }
+
+  std::string data_file = table_data_file(base_dir_.c_str(), name());
+  ::remove(data_file.c_str());
+
+  // 4. 删除元数据文件
+  std::string meta_file = table_meta_file(base_dir_.c_str(), name());
+  ::remove(meta_file.c_str());
+
+  LOG_INFO("Table %s has been removed.", name());
+  return RC::SUCCESS;
 }
 
 RC Table::open(const char *meta_file, const char *base_dir, CLogManager *clog_manager)
@@ -342,7 +385,8 @@ RC Table::make_record(int value_num, const Value *values, char *&record_out)
   for (int i = 0; i < value_num; i++) {
     const FieldMeta *field = table_meta_.field(i + normal_field_start_index);
     const Value &value = values[i];
-    if (field->type() != value.type) {
+    // 允许 CHARS 值插入 DATES 字段（日期字符串会被转换）
+    if (field->type() != value.type && !(field->type() == DATES && value.type == CHARS)) {
       LOG_ERROR("Invalid value type. table name =%s, field name=%s, type=%d, but given=%d",
           table_meta_.name(),
           field->name(),
@@ -365,8 +409,22 @@ RC Table::make_record(int value_num, const Value *values, char *&record_out)
       if (copy_len > data_len) {
         copy_len = data_len + 1;
       }
+      memcpy(record + field->offset(), value.data, copy_len);
+    } else if (field->type() == DATES) {
+      // 将日期字符串 'YYYY-MM-DD' 转换为 YYYYMMDD int
+      int date_val;
+      fprintf(stderr, "DEBUG make_record: field=%s type=DATES value.type=%d value.data='%s'\n",
+              field->name(), value.type, (const char *)value.data);
+      if (parse_date_string((const char *)value.data, &date_val) != 0) {
+        fprintf(stderr, "DEBUG make_record: parse_date_string FAILED for '%s'\n", (const char *)value.data);
+        delete[] record;
+        return RC::SCHEMA_FIELD_TYPE_MISMATCH;
+      }
+      fprintf(stderr, "DEBUG make_record: date_val=%d\n", date_val);
+      memcpy(record + field->offset(), &date_val, sizeof(date_val));
+    } else {
+      memcpy(record + field->offset(), value.data, copy_len);
     }
-    memcpy(record + field->offset(), value.data, copy_len);
   }
 
   record_out = record;
@@ -638,10 +696,119 @@ RC Table::create_index(Trx *trx, const char *index_name, const char *attribute_n
   return rc;
 }
 
+struct RecordUpdaterContext {
+  Table *table;
+  Trx *trx;
+  const char *attr_name;
+  const Value *value;
+  int updated_count;
+  RC rc;
+};
+
+static RC record_updater_adapter(Record *record, void *context)
+{
+  RecordUpdaterContext *ctx = (RecordUpdaterContext *)context;
+  Table *table = ctx->table;
+
+  // 获取字段元数据
+  const FieldMeta *field = table->table_meta().field(ctx->attr_name);
+  if (nullptr == field) {
+    ctx->rc = RC::SCHEMA_FIELD_NOT_EXIST;
+    return ctx->rc;
+  }
+
+  // 检查值类型
+  if (field->type() != ctx->value->type &&
+      !(field->type() == DATES && ctx->value->type == CHARS)) {
+    ctx->rc = RC::SCHEMA_FIELD_TYPE_MISMATCH;
+    return ctx->rc;
+  }
+
+  // 删除旧索引条目
+  RC rc = table->delete_entry_of_indexes(record->data(), record->rid(), false);
+  if (rc != RC::SUCCESS) {
+    ctx->rc = rc;
+    return rc;
+  }
+
+  // 更新记录数据
+  if (field->type() == DATES && ctx->value->type == CHARS) {
+    int date_val;
+    if (parse_date_string((const char *)ctx->value->data, &date_val) != 0) {
+      ctx->rc = RC::SCHEMA_FIELD_TYPE_MISMATCH;
+      return ctx->rc;
+    }
+    memcpy(record->data() + field->offset(), &date_val, sizeof(date_val));
+  } else {
+    memcpy(record->data() + field->offset(), ctx->value->data, field->len());
+  }
+
+  // 插入新索引条目
+  rc = table->insert_entry_of_indexes(record->data(), record->rid());
+  if (rc != RC::SUCCESS) {
+    ctx->rc = rc;
+    return rc;
+  }
+
+  ctx->updated_count++;
+  ctx->rc = RC::SUCCESS;
+  return RC::SUCCESS;
+}
+
 RC Table::update_record(Trx *trx, const char *attribute_name, const Value *value, int condition_num,
     const Condition conditions[], int *updated_count)
 {
-  return RC::GENERIC_ERROR;
+  if (common::is_blank(attribute_name) || nullptr == value) {
+    return RC::INVALID_ARGUMENT;
+  }
+
+  // 将 Condition 数组转换为 ConditionFilter
+  CompositeConditionFilter condition_filter;
+  DefaultConditionFilter *default_filters[MAX_NUM];
+  for (int i = 0; i < condition_num && i < MAX_NUM; i++) {
+    default_filters[i] = new DefaultConditionFilter();
+    const Condition &c = conditions[i];
+    ConDesc left_desc, right_desc;
+    if (c.left_is_attr) {
+      left_desc.is_attr = true;
+      left_desc.attr_offset = table_meta_.field(c.left_attr.attribute_name)->offset();
+    } else {
+      left_desc.is_attr = false;
+      left_desc.value = c.left_value.data;
+    }
+    if (c.right_is_attr) {
+      right_desc.is_attr = true;
+      right_desc.attr_offset = table_meta_.field(c.right_attr.attribute_name)->offset();
+    } else {
+      right_desc.is_attr = false;
+      right_desc.value = c.right_value.data;
+    }
+    const FieldMeta *field_meta = table_meta_.field(
+        c.left_is_attr ? c.left_attr.attribute_name : c.right_attr.attribute_name);
+    default_filters[i]->init(left_desc, right_desc,
+        field_meta ? field_meta->type() : INTS, c.comp);
+    condition_filter.add_filter(*default_filters[i]);
+  }
+
+  RecordUpdaterContext ctx;
+  ctx.table = this;
+  ctx.trx = trx;
+  ctx.attr_name = attribute_name;
+  ctx.value = value;
+  ctx.updated_count = 0;
+  ctx.rc = RC::SUCCESS;
+
+  RC rc = scan_record(trx, condition_num > 0 ? &condition_filter : nullptr, -1,
+                      &ctx, record_updater_adapter);
+
+  for (int i = 0; i < condition_num && i < MAX_NUM; i++) {
+    delete default_filters[i];
+  }
+
+  if (updated_count != nullptr) {
+    *updated_count = ctx.updated_count;
+  }
+  return ctx.rc != RC::SUCCESS ? ctx.rc : rc;
 }
 
 class RecordDeleter {

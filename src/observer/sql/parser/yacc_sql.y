@@ -83,8 +83,12 @@ ParserContext *get_context(yyscan_t scanner)
         INT_T
         STRING_T
         FLOAT_T
+        DATE_T
         HELP
         EXIT
+        PLUS
+        MINUS
+        DIV
         DOT //QUOTE
         INTO
         VALUES
@@ -102,6 +106,10 @@ ParserContext *get_context(yyscan_t scanner)
         LE
         GE
         NE
+        COUNT
+        MAX
+        MIN
+        AVG
 
 %union {
   struct _Attr *attr;
@@ -268,6 +276,7 @@ type:
 	INT_T { $$=INTS; }
        | STRING_T { $$=CHARS; }
        | FLOAT_T { $$=FLOATS; }
+       | DATE_T { $$=DATES; }
        ;
 ID_get:
 	ID 
@@ -354,9 +363,76 @@ select:				/*  select 语句的语法解析树*/
 	;
 
 select_attr:
-    STAR {  
+    STAR attr_list {  
 			RelAttr attr;
 			relation_attr_init(&attr, NULL, "*");
+			selects_append_attribute(&CONTEXT->ssql->sstr.selection, &attr);
+		}
+    | COUNT LBRACE STAR RBRACE attr_list {
+			selects_append_aggregate(&CONTEXT->ssql->sstr.selection, AGGR_COUNT_STAR, NULL);
+		}
+    | COUNT LBRACE ID RBRACE attr_list {
+			selects_append_aggregate(&CONTEXT->ssql->sstr.selection, AGGR_COUNT, $3);
+		}
+    | MAX LBRACE ID RBRACE attr_list {
+			selects_append_aggregate(&CONTEXT->ssql->sstr.selection, AGGR_MAX, $3);
+		}
+    | MIN LBRACE ID RBRACE attr_list {
+			selects_append_aggregate(&CONTEXT->ssql->sstr.selection, AGGR_MIN, $3);
+		}
+    | AVG LBRACE ID RBRACE attr_list {
+			selects_append_aggregate(&CONTEXT->ssql->sstr.selection, AGGR_AVG, $3);
+		}
+    | ID PLUS ID attr_list {
+			RelAttr attr;
+			relation_attr_init(&attr, NULL, $1);
+			selects_append_attribute(&CONTEXT->ssql->sstr.selection, &attr);
+			relation_attr_init(&attr, NULL, $3);
+			attr.arith_op = 1;
+			selects_append_attribute(&CONTEXT->ssql->sstr.selection, &attr);
+		}
+    | ID PLUS value attr_list {
+			RelAttr attr;
+			relation_attr_init(&attr, NULL, $1);
+			selects_append_attribute(&CONTEXT->ssql->sstr.selection, &attr);
+		}
+    | ID MINUS ID attr_list {
+			RelAttr attr;
+			relation_attr_init(&attr, NULL, $1);
+			selects_append_attribute(&CONTEXT->ssql->sstr.selection, &attr);
+			relation_attr_init(&attr, NULL, $3);
+			attr.arith_op = 2;
+			selects_append_attribute(&CONTEXT->ssql->sstr.selection, &attr);
+		}
+    | ID MINUS value attr_list {
+			RelAttr attr;
+			relation_attr_init(&attr, NULL, $1);
+			selects_append_attribute(&CONTEXT->ssql->sstr.selection, &attr);
+		}
+    | ID STAR ID attr_list {
+			RelAttr attr;
+			relation_attr_init(&attr, NULL, $1);
+			selects_append_attribute(&CONTEXT->ssql->sstr.selection, &attr);
+			relation_attr_init(&attr, NULL, $3);
+			attr.arith_op = 3;
+			selects_append_attribute(&CONTEXT->ssql->sstr.selection, &attr);
+		}
+    | ID STAR value attr_list {
+			RelAttr attr;
+			relation_attr_init(&attr, NULL, $1);
+			selects_append_attribute(&CONTEXT->ssql->sstr.selection, &attr);
+		}
+    | ID DIV ID attr_list {
+			RelAttr attr;
+			relation_attr_init(&attr, NULL, $1);
+			selects_append_attribute(&CONTEXT->ssql->sstr.selection, &attr);
+			relation_attr_init(&attr, NULL, $3);
+			attr.arith_op = 4;
+			selects_append_attribute(&CONTEXT->ssql->sstr.selection, &attr);
+		}
+    | ID DIV value attr_list {
+			RelAttr attr;
+			relation_attr_init(&attr, NULL, $1);
 			selects_append_attribute(&CONTEXT->ssql->sstr.selection, &attr);
 		}
     | ID attr_list {

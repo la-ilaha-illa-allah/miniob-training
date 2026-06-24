@@ -13,11 +13,46 @@ See the Mulan PSL v2 for more details. */
 //
 
 #include <mutex>
+#include <string.h>
 #include "sql/parser/parse.h"
 #include "rc.h"
 #include "common/log/log.h"
 
 RC parse(char *st, Query *sqln);
+
+// 解析日期字符串 'YYYY-MM-DD' 为 YYYYMMDD 整数
+// 返回 0 表示成功，非 0 表示非法日期
+extern "C" int parse_date_string(const char *date_str, int *date_val)
+{
+  if (date_str == nullptr || strlen(date_str) < 10) {
+    return -1;
+  }
+  // 去掉引号
+  const char *p = date_str;
+  if (p[0] == '\'' || p[0] == '\"') p++;
+  int year = 0, month = 0, day = 0;
+  if (sscanf(p, "%d-%d-%d", &year, &month, &day) != 3) {
+    return -1;
+  }
+  // 检查范围
+  if (year < 1970 || year > 2038) {
+    return -1;
+  }
+  if (month < 1 || month > 12) {
+    return -1;
+  }
+  // 每月天数
+  int days_in_month[] = {0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+  // 闰年
+  if ((year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)) {
+    days_in_month[2] = 29;
+  }
+  if (day < 1 || day > days_in_month[month]) {
+    return -1;
+  }
+  *date_val = year * 10000 + month * 100 + day;
+  return 0;
+}
 
 #ifdef __cplusplus
 extern "C" {
@@ -30,6 +65,7 @@ void relation_attr_init(RelAttr *relation_attr, const char *relation_name, const
     relation_attr->relation_name = nullptr;
   }
   relation_attr->attribute_name = strdup(attribute_name);
+  relation_attr->arith_op = 0;
 }
 
 void relation_attr_destroy(RelAttr *relation_attr)
@@ -55,6 +91,11 @@ void value_init_float(Value *value, float v)
 void value_init_string(Value *value, const char *v)
 {
   value->type = CHARS;
+  value->data = strdup(v);
+}
+void value_init_date(Value *value, const char *v)
+{
+  value->type = DATES;
   value->data = strdup(v);
 }
 void value_destroy(Value *value)
@@ -125,6 +166,28 @@ void selects_append_conditions(Selects *selects, Condition conditions[], size_t 
     selects->conditions[i] = conditions[i];
   }
   selects->condition_num = condition_num;
+}
+
+void aggr_info_init(AggrInfo *aggr_info, enum AggrOp op, const char *attr_name)
+{
+  aggr_info->op = op;
+  aggr_info->attribute_name = (attr_name != nullptr) ? strdup(attr_name) : nullptr;
+}
+
+void aggr_info_destroy(AggrInfo *aggr_info)
+{
+  if (aggr_info->attribute_name != nullptr) {
+    free(aggr_info->attribute_name);
+    aggr_info->attribute_name = nullptr;
+  }
+  aggr_info->op = AGGR_NONE;
+}
+
+void selects_append_aggregate(Selects *selects, enum AggrOp op, const char *attr_name)
+{
+  selects_append_attribute(selects, nullptr);
+  AggrInfo *aggr = &selects->aggr_infos[selects->aggr_num++];
+  aggr_info_init(aggr, op, attr_name);
 }
 
 void selects_destroy(Selects *selects)

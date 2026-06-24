@@ -24,6 +24,7 @@ enum class ExprType {
   NONE,
   FIELD,
   VALUE,
+  ARITHMETIC,
 };
 
 class Expression
@@ -98,6 +99,46 @@ public:
     cell = tuple_cell_;
   }
 
+  AttrType value_type() const { return tuple_cell_.attr_type(); }
+  const char *data() const { return tuple_cell_.data(); }
+
 private:
   TupleCell tuple_cell_;
+};
+
+enum class ArithOp {
+  ADD,
+  SUB,
+  MUL,
+  DIV,
+  NEG,
+};
+
+class ArithExpr : public Expression
+{
+public:
+  ArithExpr() = default;
+  ArithExpr(ArithOp op, Expression *left, Expression *right)
+    : op_(op), left_(left), right_(right)
+  {}
+
+  virtual ~ArithExpr()
+  {
+    delete left_;
+    delete right_;
+  }
+
+  ExprType type() const override { return ExprType::ARITHMETIC; }
+  RC get_value(const Tuple &tuple, TupleCell &cell) const override;
+
+  Expression *left() const { return left_; }
+  Expression *right() const { return right_; }
+  ArithOp op() const { return op_; }
+
+private:
+  ArithOp op_;
+  Expression *left_ = nullptr;
+  Expression *right_ = nullptr;
+  mutable int int_result_ = 0;
+  mutable float float_result_ = 0.0f;
 };

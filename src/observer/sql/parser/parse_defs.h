@@ -27,6 +27,7 @@ See the Mulan PSL v2 for more details. */
 typedef struct {
   char *relation_name;   // relation name (may be NULL) 表名
   char *attribute_name;  // attribute name              属性名
+  int arith_op;          // 0=none, 1=ADD, 2=SUB, 3=MUL, 4=DIV
 } RelAttr;
 
 typedef enum {
@@ -45,7 +46,8 @@ typedef enum
   UNDEFINED,
   CHARS,
   INTS,
-  FLOATS
+  FLOATS,
+  DATES
 } AttrType;
 
 //属性值
@@ -66,10 +68,30 @@ typedef struct _Condition {
   Value right_value;   // right-hand side value if right_is_attr = FALSE
 } Condition;
 
+// 聚合函数类型
+enum AggrOp {
+  AGGR_NONE = 0,
+  AGGR_COUNT,
+  AGGR_MAX,
+  AGGR_MIN,
+  AGGR_AVG,
+  AGGR_COUNT_STAR,
+};
+
+typedef struct {
+  enum AggrOp op;
+  char *attribute_name;
+} AggrInfo;
+
+void aggr_info_init(AggrInfo *aggr_info, enum AggrOp op, const char *attr_name);
+void aggr_info_destroy(AggrInfo *aggr_info);
+
 // struct of select
 typedef struct {
   size_t attr_num;                // Length of attrs in Select clause
   RelAttr attributes[MAX_NUM];    // attrs in Select clause
+  size_t aggr_num;                // Length of aggregate functions
+  AggrInfo aggr_infos[MAX_NUM];   // aggregate function infos
   size_t relation_num;            // Length of relations in Fro clause
   char *relations[MAX_NUM];       // relations in From clause
   size_t condition_num;           // Length of conditions in Where clause
@@ -190,7 +212,12 @@ void relation_attr_destroy(RelAttr *relation_attr);
 void value_init_integer(Value *value, int v);
 void value_init_float(Value *value, float v);
 void value_init_string(Value *value, const char *v);
+void value_init_date(Value *value, const char *v);
 void value_destroy(Value *value);
+
+// 解析日期字符串 'YYYY-MM-DD' 为 YYYYMMDD 整数，验证合法性
+// 返回 0 表示成功，非 0 表示非法日期
+int parse_date_string(const char *date_str, int *date_val);
 
 void condition_init(Condition *condition, CompOp comp, int left_is_attr, RelAttr *left_attr, Value *left_value,
     int right_is_attr, RelAttr *right_attr, Value *right_value);
@@ -203,6 +230,7 @@ void selects_init(Selects *selects, ...);
 void selects_append_attribute(Selects *selects, RelAttr *rel_attr);
 void selects_append_relation(Selects *selects, const char *relation_name);
 void selects_append_conditions(Selects *selects, Condition conditions[], size_t condition_num);
+void selects_append_aggregate(Selects *selects, enum AggrOp op, const char *attr_name);
 void selects_destroy(Selects *selects);
 
 void inserts_init(Inserts *inserts, const char *relation_name, Value values[], size_t value_num);

@@ -14,6 +14,7 @@ See the Mulan PSL v2 for more details. */
 #ifndef __OBSERVER_STORAGE_PERSIST_HANDLER_H_
 #define __OBSERVER_STORAGE_PERSIST_HANDLER_H_
 
+#include <cstdint>
 #include <sys/types.h>
 #include <sys/stat.h>
 #include <fcntl.h>

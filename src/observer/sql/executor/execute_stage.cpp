@@ -31,6 +31,7 @@ See the Mulan PSL v2 for more details. */
 #include "sql/operator/index_scan_operator.h"
 #include "sql/operator/predicate_operator.h"
 #include "sql/operator/delete_operator.h"
+#include "sql/operator/update_operator.h"
 #include "sql/operator/project_operator.h"
 #include "sql/stmt/stmt.h"
 #include "sql/stmt/select_stmt.h"
@@ -143,7 +144,7 @@ void ExecuteStage::handle_request(common::StageEvent *event)
       do_insert(sql_event);
     } break;
     case StmtType::UPDATE: {
-      //do_update((UpdateStmt *)stmt, session_event);
+      do_update(sql_event);
     } break;
     case StmtType::DELETE: {
       do_delete(sql_event);
@@ -170,7 +171,9 @@ void ExecuteStage::handle_request(common::StageEvent *event)
       do_desc_table(sql_event);
     } break;
 
-    case SCF_DROP_TABLE:
+    case SCF_DROP_TABLE: {
+      do_drop_table(sql_event);
+    } break;
     case SCF_DROP_INDEX:
     case SCF_LOAD_DATA: {
       default_storage_stage_->handle_event(event);
@@ -411,6 +414,74 @@ RC ExecuteStage::do_select(SQLStageEvent *sql_event)
 
   PredicateOperator pred_oper(select_stmt->filter_stmt());
   pred_oper.add_child(scan_oper);
+
+  // 聚合查询处理
+  if (select_stmt->has_aggregate()) {
+    rc = pred_oper.open();
+    if (rc != RC::SUCCESS) return rc;
+
+    const auto &aggr_infos = select_stmt->aggr_infos();
+    const auto &query_fields = select_stmt->query_fields();
+    int aggr_count = aggr_infos.size();
+    std::vector<int> counts(aggr_count, 0), max_ints(aggr_count, 0), min_ints(aggr_count, 0);
+    std::vector<float> max_floats(aggr_count, 0), min_floats(aggr_count, 0), sums(aggr_count, 0);
+    std::vector<bool> has_data(aggr_count, false);
+    int row_count = 0;
+
+    while (RC::SUCCESS == (rc = pred_oper.next())) {
+      Tuple *tuple = pred_oper.current_tuple();
+      if (nullptr == tuple) break;
+      row_count++;
+      for (int i = 0; i < aggr_count; i++) {
+        switch (aggr_infos[i].op) {
+          case AGGR_COUNT_STAR: counts[i] = row_count; break;
+          case AGGR_COUNT: case AGGR_MAX: case AGGR_MIN: case AGGR_AVG: {
+            if (i >= (int)query_fields.size()) break;
+            TupleCell cell; tuple->find_cell(query_fields[i], cell);
+            if (cell.attr_type() == INTS) {
+              int v = *(int *)cell.data();
+              if (!has_data[i] || v > max_ints[i]) max_ints[i] = v;
+              if (!has_data[i] || v < min_ints[i]) min_ints[i] = v;
+              sums[i] += v; counts[i]++;
+            } else if (cell.attr_type() == FLOATS) {
+              float v = *(float *)cell.data();
+              if (!has_data[i] || v > max_floats[i]) max_floats[i] = v;
+              if (!has_data[i] || v < min_floats[i]) min_floats[i] = v;
+              sums[i] += v; counts[i]++;
+            }
+            has_data[i] = true;
+          } break;
+          default: break;
+        }
+      }
+    }
+    pred_oper.close();
+
+    std::stringstream ss;
+    for (int i = 0; i < aggr_count; i++) {
+      if (i > 0) ss << " | ";
+      switch (aggr_infos[i].op) {
+        case AGGR_COUNT_STAR: ss << row_count; break;
+        case AGGR_COUNT: ss << counts[i]; break;
+        case AGGR_MAX:
+          if (!has_data[i]) ss << "NULL";
+          else if (query_fields[i].meta()->type() == FLOATS) ss << double2string(max_floats[i]);
+          else ss << max_ints[i]; break;
+        case AGGR_MIN:
+          if (!has_data[i]) ss << "NULL";
+          else if (query_fields[i].meta()->type() == FLOATS) ss << double2string(min_floats[i]);
+          else ss << min_ints[i]; break;
+        case AGGR_AVG:
+          if (!has_data[i] || counts[i] == 0) ss << "NULL";
+          else ss << double2string(sums[i] / (float)counts[i]); break;
+        default: break;
+      }
+    }
+    ss << std::endl;
+    session_event->set_response(ss.str());
+    return RC::SUCCESS;
+  }
+
   ProjectOperator project_oper;
   project_oper.add_child(&pred_oper);
   for (const Field &field : select_stmt->query_fields()) {
@@ -477,6 +548,20 @@ RC ExecuteStage::do_create_table(SQLStageEvent *sql_event)
   }
   return rc;
 }
+RC ExecuteStage::do_drop_table(SQLStageEvent *sql_event)
+{
+  const DropTable &drop_table = sql_event->query()->sstr.drop_table;
+  SessionEvent *session_event = sql_event->session_event();
+  Db *db = session_event->session()->get_current_db();
+  RC rc = db->drop_table(drop_table.relation_name);
+  if (rc == RC::SUCCESS) {
+    session_event->set_response("SUCCESS\n");
+  } else {
+    session_event->set_response("FAILURE\n");
+  }
+  return rc;
+}
+
 RC ExecuteStage::do_create_index(SQLStageEvent *sql_event)
 {
   SessionEvent *session_event = sql_event->session_event();
@@ -614,6 +699,30 @@ RC ExecuteStage::do_delete(SQLStageEvent *sql_event)
       trx->next_current_id();
       session_event->set_response("SUCCESS\n");
     }
+  }
+  return rc;
+}
+
+RC ExecuteStage::do_update(SQLStageEvent *sql_event)
+{
+  Stmt *stmt = sql_event->stmt();
+  SessionEvent *session_event = sql_event->session_event();
+  Session *session = session_event->session();
+  Db *db = session->get_current_db();
+  Trx *trx = session->current_trx();
+
+  UpdateStmt *update_stmt = (UpdateStmt *)stmt;
+  TableScanOperator scan_oper(update_stmt->table());
+  PredicateOperator pred_oper(update_stmt->filter_stmt());
+  pred_oper.add_child(&scan_oper);
+  UpdateOperator update_oper(update_stmt, trx);
+  update_oper.add_child(&pred_oper);
+
+  RC rc = update_oper.open();
+  if (rc == RC::SUCCESS) {
+    session_event->set_response("SUCCESS\n");
+  } else {
+    session_event->set_response("FAILURE\n");
   }
   return rc;
 }

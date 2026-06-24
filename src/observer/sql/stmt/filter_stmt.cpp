@@ -16,6 +16,7 @@ See the Mulan PSL v2 for more details. */
 #include "common/log/log.h"
 #include "common/lang/string.h"
 #include "sql/stmt/filter_stmt.h"
+#include "sql/parser/parse_defs.h"
 #include "storage/common/db.h"
 #include "storage/common/table.h"
 
@@ -122,6 +123,49 @@ RC FilterStmt::create_filter_unit(Db *db, Table *default_table, std::unordered_m
   filter_unit->set_comp(comp);
   filter_unit->set_left(left);
   filter_unit->set_right(right);
+
+  // 日期类型转换：如果字段是 DATES 且比较值是 CHARS 字符串，将字符串转为日期 int
+  if (left->type() == ExprType::FIELD && right->type() == ExprType::VALUE) {
+    FieldExpr *field_expr = static_cast<FieldExpr *>(left);
+    ValueExpr *value_expr = static_cast<ValueExpr *>(right);
+    TupleCell cell;
+    value_expr->get_tuple_cell(cell);
+    if (field_expr->field().attr_type() == DATES && cell.attr_type() == CHARS) {
+      int date_val;
+      if (parse_date_string(cell.data(), &date_val) != 0) {
+        delete left;
+        delete right;
+        return RC::SCHEMA_FIELD_TYPE_MISMATCH;
+      }
+      delete right;
+      Value date_value;
+      date_value.type = DATES;
+      date_value.data = malloc(sizeof(int));
+      memcpy(date_value.data, &date_val, sizeof(int));
+      right = new ValueExpr(date_value);
+      filter_unit->set_right(right);
+    }
+  } else if (right->type() == ExprType::FIELD && left->type() == ExprType::VALUE) {
+    FieldExpr *field_expr = static_cast<FieldExpr *>(right);
+    ValueExpr *value_expr = static_cast<ValueExpr *>(left);
+    TupleCell cell;
+    value_expr->get_tuple_cell(cell);
+    if (field_expr->field().attr_type() == DATES && cell.attr_type() == CHARS) {
+      int date_val;
+      if (parse_date_string(cell.data(), &date_val) != 0) {
+        delete left;
+        delete right;
+        return RC::SCHEMA_FIELD_TYPE_MISMATCH;
+      }
+      delete left;
+      Value date_value;
+      date_value.type = DATES;
+      date_value.data = malloc(sizeof(int));
+      memcpy(date_value.data, &date_val, sizeof(int));
+      left = new ValueExpr(date_value);
+      filter_unit->set_left(left);
+    }
+  }
 
   // 检查两个类型是否能够比较
   return rc;

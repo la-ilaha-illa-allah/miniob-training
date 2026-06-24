@@ -65,8 +65,30 @@ RC SelectStmt::create(Db *db, const Selects &select_sql, Stmt *&stmt)
   
   // collect query fields in `select` statement
   std::vector<Field> query_fields;
+  std::vector<AggrInfo> aggr_infos;
+  int aggr_idx = select_sql.aggr_num - 1;
   for (int i = select_sql.attr_num - 1; i >= 0; i--) {
     const RelAttr &relation_attr = select_sql.attributes[i];
+
+    // 聚合函数字段：跳过，从 aggr_infos 查找
+    if (relation_attr.relation_name == nullptr && relation_attr.attribute_name == nullptr) {
+      if (aggr_idx >= 0) {
+        AggrInfo ai = select_sql.aggr_infos[aggr_idx];
+        if (ai.op == AGGR_COUNT_STAR) {
+          aggr_infos.push_back(ai);
+        } else if (ai.attribute_name != nullptr) {
+          const FieldMeta *field_meta = tables[0]->table_meta().field(ai.attribute_name);
+          if (nullptr == field_meta) {
+            LOG_WARN("no such field for aggregate: %s", ai.attribute_name);
+            return RC::SCHEMA_FIELD_MISSING;
+          }
+          query_fields.push_back(Field(tables[0], field_meta));
+          aggr_infos.push_back(ai);
+        }
+        aggr_idx--;
+      }
+      continue;
+    }
 
     if (common::is_blank(relation_attr.relation_name) && 0 == strcmp(relation_attr.attribute_name, "*")) {
       for (Table *table : tables) {
@@ -142,6 +164,7 @@ RC SelectStmt::create(Db *db, const Selects &select_sql, Stmt *&stmt)
   SelectStmt *select_stmt = new SelectStmt();
   select_stmt->tables_.swap(tables);
   select_stmt->query_fields_.swap(query_fields);
+  select_stmt->aggr_infos_.swap(aggr_infos);
   select_stmt->filter_stmt_ = filter_stmt;
   stmt = select_stmt;
   return RC::SUCCESS;
